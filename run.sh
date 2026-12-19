@@ -10,10 +10,11 @@
 #
 # MODEL   downloaded Meta Muse-Glimmer-1.5-30B-INT4 (recommended) or Muse-Glimmer-1.5-30B folder
 # DRAFT   downloaded Meta assistant folder (required for SPEC=dflash2)
-# MODE    auto (default: dual for INT4 on >=40 GB GPUs, bf16 otherwise), dual (W4A16 decode + CUTLASS W8A8 prefill/4u+),
-#         lossless (exact Meta INT4 W4A16 only; 2.40M KV on 64 GB, also fits on 24 GB GPUs), or bf16 (requires 2x 64 GB)
+# MODE    auto (default: INT4 folder -> dual on GPUs of 46 GB or more, lossless on smaller ones; BF16 folder -> bf16),
+#         dual (W4A16 decode + CUTLASS W8A8 prefill/4u+), lossless (Meta's INT4 weights unchanged, W4A16 only;
+#         2.86M KV on 64 GB, also fits on 24 GB GPUs), or bf16 (requires 2x 64 GB)
 # ATTN    hybrid (default: 39 SWA layers on FA2 + 13 global & 5 DFlash2 layers on FlashInfer), fa2, or flashinfer
-# KV      fp16 (default, fastest; ~965k KV in dual / 2.40M in lossless on 64 GB) or fp8 (forces FlashInfer, ~1.64M KV in dual)
+# KV      fp16 (default, fastest; ~965k KV in dual / 2.86M in lossless on 64 GB) or fp8 (forces FlashInfer, ~1.64M KV in dual)
 # SPEC    dflash2 (default) or none
 # K       speculative draft tokens per step (default 15; try 7 for high-concurrency prose workloads)
 # GPU     GPU index, comma-separated indices, or UUID as nvidia-smi shows them (default 0)

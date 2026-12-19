@@ -6,21 +6,29 @@ Ampere GPUs — running the full 262k context on one 64 GB card (`CMP 170HX` / `
 on a single 24 GB card (`RTX 3090`).
 
 Standard vLLM builds cannot load Meta's `fractional_q4` checkpoint directly, and re-quantizing from the BF16 checkpoint
-degrades quality. This repository adds an exact `fractional_q4` backend (`uint4`, `group_size=256`, FP16 scale and
-zero-point) using Humming on Ampere, pairs it with CUTLASS `W8A8` INT8 Tensor Cores for prefill and multi-user batches,
-fuses sandwich RMSNorm/SiLU/sigmoid+INT8 passes in custom CUDA, and routes sliding-window vs global layers to hybrid
-FA2 + FlashInfer attention.
+degrades quality. This repository adds a native `fractional_q4` backend that uses Meta's 4-bit codes, scales and
+offsets unchanged (`uint4`, `group_size=256`, FP16 scale and zero-point) using Humming on Ampere, pairs it with CUTLASS
+`W8A8` INT8 Tensor Cores for prefill and multi-user batches, fuses sandwich RMSNorm/SiLU/sigmoid+INT8 passes in custom
+CUDA, and routes sliding-window vs global layers to hybrid FA2 + FlashInfer attention.
 
 On one NVIDIA CMP 170HX (GA100, sm_80, 64 GB, `MODE=dual`, `KV=fp16`, `965k` KV tokens / `3.68x` 262k):
-- **At 250 W (stock TDP):** **160 tok/s** on prose, **401** on code, and **691** on structured output for one user
-  streaming (`154 / 364 / 589` whole-request; `20.4 ms/step`), **609 / 1,369 / 2,622 tok/s** across 8 users streaming,
-  and **4,784 tok/s** cold prefill at 2k (**4,756** at 8k, **4,376** at 32k, **3,198** at 128k, **2,358** at 262k).
-- **At 180 W:** **141 tok/s** on prose, **352** on code, and **604** on structured output for one user streaming
+- **At 250 W (stock TDP):** **160 tok/s** on prose, **401** on code, and **691** on counting (a 1–200 list) for one
+  user streaming (`154 / 364 / 589` whole-request; `20.4 ms/step`), **609 / 1,369 / 2,622 tok/s** across 8 users
+  streaming, and **4,784 tok/s** cold prefill at 2k (**4,756** at 8k, **4,376** at 32k, **3,198** at 128k, **2,358** at
+  262k).
+- **At 180 W:** **141 tok/s** on prose, **352** on code, and **604** on counting for one user streaming
   (`135 / 320 / 516` whole-request; `23.3 ms/step`), **536 / 1,209 / 2,319 tok/s** across 8 users streaming, and
   **4,180 tok/s** cold prefill at 2k (**4,158** at 8k, **3,836** at 32k, **2,833** at 128k, **2,086** at 262k).
-- **On one RTX 3090 (24 GB, `MODE=lossless`, exact Meta INT4, `173k` FP16 KV):** **132 tok/s** on prose, **312** on
-  code, and **533** on structured output for one user streaming (`26.2 ms/step`), **1,320 tok/s** prefill at 8k, and
-  `15/15` quality with zero additional quantization error (`0.4677` NLL).
+- **On one RTX 3090 (24 GB, `MODE=lossless`, Meta's INT4 weights unchanged, `173k` FP16 KV):** **132 tok/s** on prose,
+  **312** on code, and **533** on counting for one user streaming (`26.2 ms/step`), **1,320 tok/s** prefill at 8k, and
+  `15/15` quality at the NLL of a Meta-formula INT4 reference (`0.4677` against `0.4683`).
+
+`MODE=dual`, the default on 64 GB cards, trades some accuracy for speed: prompts and batches of 4 or more users run on
+INT8 weights re-derived from Meta's 4-bit grid. Its NLL is `0.4967` against `0.4677` for `MODE=lossless` (+2.9%
+perplexity; Meta's INT4 itself is +7.4% over BF16). `MODE=lossless` keeps Meta's INT4 weights unchanged, reads prompts at
+about 2,350 tok/s instead of 4,200, writes at the same speed for one user, and leaves 2.86M KV tokens. See
+[Quality Verification](#quality-verification) and [Known Limitations](#known-limitations) (text only in the 4-bit
+modes; structured outputs are not enforced).
 
 The base image `vllm/vllm-openai:qwen4` (`vLLM 0.1.dev26393+gf247de72b`) is not modified; `run.sh` mounts the patches
 over it and compiles the sm_80/sm_86 CUDA library into the cache folder on first start (~2 s). The 74-SM Humming tile
@@ -40,7 +48,8 @@ DRAFT=/path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
 GPU=0 PORT=8000 ./run.sh
 ```
 
-Test request (Muse Glimmer supports `"reasoning_effort": "low" | "medium" | "high"`):
+Test request (Muse Glimmer supports `"reasoning_effort": "low" | "medium" | "high" | "xhigh"`; the chat template's
+default is `"xhigh"`):
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/chat/completions \
@@ -52,7 +61,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
   }'
 ```
 
-### 1× 64 GB Ampere — Exact Bit-Exact Meta INT4 & 2.40M KV (`MODE=lossless`)
+### 1× 64 GB Ampere — Meta's INT4 Weights Unchanged & 2.86M KV (`MODE=lossless`)
 
 ```bash
 MODEL=/path/to/Muse-Glimmer-1.5-30B-INT4 \
@@ -94,9 +103,9 @@ subsequent starts take ~60–75 seconds.
 |---|---|---|
 | `MODEL` | *(required)* | Path to `Muse-Glimmer-1.5-30B-INT4` or `Muse-Glimmer-1.5-30B` |
 | `DRAFT` | *(required for `dflash2`)* | Path to `Muse-Glimmer-1.5-30B-INT4-assistant` or `-assistant` |
-| `MODE` | `auto` | `auto` (`dual` for `fractional_q4`, else `bf16`), `dual` (W4A16 decode + CUTLASS W8A8 prefill/4u+), `lossless` (exact W4A16 only, `15.45 GiB`), or `bf16` (`TP=2`) |
+| `MODE` | `auto` | `auto` (INT4 folder: `dual` on GPUs of 46 GB or more, `lossless` on smaller ones; BF16 folder: `bf16`), `dual` (W4A16 decode + CUTLASS W8A8 prefill/4u+), `lossless` (Meta's INT4 weights unchanged, W4A16 only, `15.45 GiB`), or `bf16` (`TP=2`) |
 | `ATTN` | `hybrid` | `hybrid` (39 SWA layers on FA2 + 13 global & 5 DFlash2 layers on FlashInfer), `fa2`, or `flashinfer` |
-| `KV` | `fp16` | `fp16` (`965k` KV in `dual`, `2.40M` in `lossless`) or `fp8` (auto-routes to FlashInfer; `1.64M` KV in `dual`) |
+| `KV` | `fp16` | `fp16` (`965k` KV in `dual`, `2.86M` in `lossless` on 64 GB at the default `BATCH`) or `fp8` (auto-routes to FlashInfer; `1.64M` KV in `dual`) |
 | `SPEC` | `dflash2` | `dflash2` or `none` |
 | `K` | `15` | Speculative draft length per verify step (`7` increases 4–8u prose throughput at lower peak list/code speed) |
 | `GPU` | `0` | GPU index, comma-separated list, or UUID |
@@ -114,17 +123,19 @@ Any trailing arguments are forwarded directly to `vllm serve`.
 
 ## What the Patches Do
 
-1. **Native exact `fractional_q4` backend (`patches/fractional_q4.py`)**
+1. **Native `fractional_q4` backend (`patches/fractional_q4.py`)**
    - Registers Meta's `"fractional_q4"` quantization format (`uint4`, `group_size=256`, FP16 `weight_scale` &
      `weight_offset`) directly in vLLM.
-   - Maps `(q + weight_offset) * weight_scale` bit-exactly onto Humming's `(q - zero_point) * scale` with
-     `zero_point = -weight_offset` in pure `--dtype float16` (`cos = 0.99999988`, `rel_l2 = 0.00039` vs FP32 reference;
-     16× lower weight error than BF16).
+   - Maps `(q + weight_offset) * weight_scale` onto Humming's `(q - zero_point) * scale` with
+     `zero_point = -weight_offset` in `--dtype float16`. Meta's 4-bit codes, scales and offsets are used as shipped, with
+     no re-quantization. The arithmetic is FP16, so individual weights are not bit-identical to Meta's BF16-rounded
+     dequant, but end to end it matches: NLL `0.4677` against `0.4683` for a reference dequantized with Meta's formula
+     and served in BF16 on the unpatched image (see [Quality Verification](#quality-verification)).
    - Applies 74-SM autotuned Humming tile overrides (`patches/tuning_sm80.json`) across all 8 Muse Glimmer + DFlash2
      shapes on CMP 170HX (+10–36% over stock Humming heuristics, +20–47% over Marlin W4A16).
 
 2. **Hybrid Dual-Precision (`M ≤ 48` W4A16 + `M > 48` CUTLASS W8A8)**
-   - Memory-bandwidth-bound decode (`M ≤ 48`, 1–2 users) runs exact 4-bit Humming W4A16.
+   - Memory-bandwidth-bound decode (`M ≤ 48`, 1–2 users) runs Meta's 4-bit weights on Humming W4A16.
    - Compute-bound prefill and 4+ user batches (`M > 48`) dispatch to GA100 INT8 Tensor Cores (`cutlass_scaled_mm`,
      `~250–265 TOPS` at 180 W) using per-channel INT8 weights derived on-the-fly from `fractional_q4` at load time,
      with zero-copy 1024-row chunking on `down_proj` (`6656×19968`: `227 → 252.5 TOPS`).
@@ -139,7 +150,7 @@ Any trailing arguments are forwarded directly to `vllm serve`.
    - Fuses `q_proj + k_proj + v_proj + output_gate_proj` into a single `qkvg_proj` (`8704×6656`) GEMM (-52 launches/step).
    - Folds `qk_scale_factor` into softmax scaling and `+1.0` Gemma norm offsets into weights at load time.
    - Activates vLLM's fused 5-layer DFlash2 context KV projection (`10240×6656` single GEMM instead of 5× `6144×6656`).
-   - Per-layer hybrid attention (`ATTN=hybrid`): runs the 39 sliding-window (`4096`) layers on FlashAttention-2 and the
+   - Per-layer hybrid attention (`ATTN=hybrid`): runs the 39 sliding-window (`2048`) layers on FlashAttention-2 and the
      13 global layers + 5 DFlash2 layers on FlashInfer, matching FA2 short-context latency while delivering 2.2× faster
      decode at 151k context.
 
@@ -153,7 +164,7 @@ All numbers measured with `reasoning_effort="low"`, `K=15`, `BATCH=2048`, `ATTN=
 
 | Workload | 180 W *(whole / stream tok/s)* | 250 W *(whole / stream tok/s)* | 250 W Gain |
 |---|---:|---:|---:|
-| Structured (`1 / 2 / 4 / 8u`) | 516 / 828 / 1,334 / 1,682 *(604 / 1,016 / 1,744 / 2,319)* | **589 / 940 / 1,480 / 1,901** *(**691 / 1,154 / 1,927 / 2,622**)* | +13–14% |
+| Counting, a 1–200 list (`1 / 2 / 4 / 8u`) | 516 / 828 / 1,334 / 1,682 *(604 / 1,016 / 1,744 / 2,319)* | **589 / 940 / 1,480 / 1,901** *(**691 / 1,154 / 1,927 / 2,622**)* | +13–14% |
 | Code (`1 / 2 / 4 / 8u`) | 320 / 457 / 672 / 888 *(352 / 522 / 861 / 1,209)* | **364 / 510 / 749 / 1,006** *(**401 / 586 / 954 / 1,369**)* | +12–14% |
 | Prose (`1 / 2 / 4 / 8u`) | 135 / 234 / 373 / 480 *(141 / 249 / 412 / 536)* | **154 / 266 / 416 / 545** *(**160 / 283 / 459 / 609**)* | +13–14% |
 | Cold Prefill (`2k / 32k`) | 4,180 / 3,836 tok/s | **4,784 / 4,376 tok/s** | +14% |
@@ -174,7 +185,7 @@ All numbers measured with `reasoning_effort="low"`, `K=15`, `BATCH=2048`, `ATTN=
 | Prompt Set | 180 W (`tok/s`, `ms/step`) | 250 W (`tok/s`, `ms/step`) |
 |---|---:|---:|
 | `real` (chat prompts) | 129.4 tok/s (`3.09 tok/step`, `23.8 ms`) | **151.0 tok/s (`3.14 tok/step`, `20.8 ms`)** |
-| `count` (structured 1–200) | 599.4 tok/s (`13.97 tok/step`, `23.3 ms`) | **683.6 tok/s (`13.97 tok/step`, `20.4 ms`)** |
+| `count` (list 1–200) | 599.4 tok/s (`13.97 tok/step`, `23.3 ms`) | **683.6 tok/s (`13.97 tok/step`, `20.4 ms`)** |
 | `random` (1k random words) | 157.2 tok/s (`3.88 tok/step`, `24.7 ms`) | **179.3 tok/s (`3.88 tok/step`, `21.6 ms`)** |
 
 ### Mode & Hardware Comparison (180 W on CMP 170HX; 300 W on RTX 3090)
@@ -190,6 +201,9 @@ All numbers measured with `reasoning_effort="low"`, `K=15`, `BATCH=2048`, `ATTN=
 | **`MODE=dual`, `ATTN=hybrid`** | **1× 170HX (250 W)** | **965k** | **4,756 / 4,376** | **691 / 401 / 160 (`20.4 ms`)** | **2,622 / 1,369 / 609** | — |
 | `MODE=lossless`, `LEN=131072` | **1× RTX 3090 (24 GB)** | 173k | 1,320 / 1,259 | **533 / 312 / 132 (`26.2 ms`)** | 1,018 / 564 / 209 | 87.1 *(32k)* |
 
+KV sizes are as logged by each benchmark run. A fresh `MODE=lossless` start with the defaults on a 64 GB card logs
+`2,862,778` KV tokens (`10.92x` 262k).
+
 ### Quality Verification
 
 Evaluated across a 15-task suite (multi-digit arithmetic, modular exponentiation, algebra, combinatorics, probability,
@@ -199,9 +213,27 @@ stdlib cross-entropy NLL/perplexity, and needle-in-a-haystack recall at 75k and 
 | Mode | 15-Task Suite | 15k Python Stdlib NLL | Perplexity | 75k / 151k Needles |
 |---|---:|---:|---:|---:|
 | Meta BF16 (`TP=2`) | 15/15 | `0.3963` | `1.486` | — |
-| `MODE=lossless` (exact Meta INT4, 170HX & RTX 3090) | 15/15 | `0.4677` | `1.596` | PASS / PASS |
+| Meta INT4 reference (Meta's dequant formula to BF16, unpatched image, `TP=2`) | 15/15 | `0.4683` | `1.597` | — |
+| `MODE=lossless` (Meta's INT4 weights unchanged, 170HX & RTX 3090) | 15/15 | `0.4677` | `1.596` | PASS / PASS |
 | `MODE=dual` (`W4A16` decode + `W8A8` prefill/4u+) | 15/15 | `0.4967` | `1.643` | PASS / PASS |
 | `MODE=dual`, `KV=fp8` | 15/15 | `0.4961` | `1.642` | PASS / PASS |
+
+The 15-task suite is a smoke test: every mode passes it, so it does not separate them. NLL does. The reference row is
+Meta's INT4 language model dequantized with the formula in Meta's `packed_quant_config.json` and served as BF16 by the
+unpatched image; `MODE=lossless` matches it, and the patched `MODE=bf16` matches unpatched BF16 (`0.3963` both).
+
+## Known Limitations
+
+- **Text only in the 4-bit modes.** `run.sh` starts vLLM with `--language-model-only`, so image and video inputs are
+  rejected. The INT4 checkpoint's vision encoder is packed in a different format that this backend does not load, so
+  the 4-bit modes do not start without that flag (tested with `dual`). `MODE=bf16` does start without it and answered
+  three simple image prompts correctly, but `run.sh` has no switch for that and it is not benchmarked.
+- **Structured outputs are not enforced.** With this vLLM build as `run.sh` starts it, `response_format`
+  (`json_schema`, `json_object`), `structured_outputs`, and `tool_choice` set to `"required"` or to a named function are
+  accepted but ignored: the model answers in free text. The unpatched image started with the same flags behaves the
+  same. Ordinary tool calling (`tool_choice: "auto"`) works.
+- **Tested hardware.** CMP 170HX (sm_80, 74 SMs) and RTX 3090 (sm_86). An A100 should take the same sm_80 path with
+  Humming's built-in tile heuristics, but it has not been tested.
 
 ## License
 
