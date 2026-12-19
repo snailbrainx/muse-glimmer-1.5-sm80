@@ -1,0 +1,21 @@
+muse-glimmer-1.5-sm80
+Copyright 2026 snailbrainx
+
+This product includes software from the vLLM project (https://github.com/vllm-project/vllm),
+Copyright contributors to the vLLM project, licensed under the Apache License, Version 2.0.
+
+The following file under patches/vllm/ is a modified copy of a file from the
+vllm/vllm-openai:qwen4 image (vLLM 0.1.dev26393+gf247de72b), changed to fuse projections,
+use custom sm_80/sm_86 CUDA sandwich norms and fused INT8 quant kernels, and support
+per-layer hybrid FA2 + FlashInfer attention; patches/sm80.diff shows every change:
+
+  model_executor/models/muse_glimmer.py
+
+The following files are original to this repository (Apache-2.0):
+
+  csrc/glimmer_sm80.cu
+  csrc/build.sh
+  patches/fractional_q4.py
+  patches/glimmer_sm80.pth
+  patches/tuning_sm80.json
+  run.sh
